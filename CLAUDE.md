@@ -74,7 +74,7 @@ Files for cold-starting a machine — referenced by setup docs, not used by `ins
 | macOS | `bootstrap/macos/Brewfile` | Minimal package list (`brew bundle install --file=...`) |
 | Windows | `bootstrap/windows/install-packages.ps1` | Minimal package list (`powershell -ExecutionPolicy Bypass -File ...`) |
 | Windows | `bootstrap/windows/disable-ctrl-space.reg` | Disable Ctrl+Space IME shortcut (conflicts with editor hotkeys) |
-| VPS | `bootstrap/vps/vps_bootstrap.sh` | Shared startup script for Debian 12 — installs Docker (skipped if download.docker.com is unreachable, e.g., behind GFW), Tailscale, git, nodejs, python3-yaml, rsync; hardens SSH (port 9906, key-only); configures UFW (including tailscale0 interface), fail2ban, unattended-upgrades. Paste into provider's "Startup Script" / "User Data" field when creating an instance. |
+| VPS | `bootstrap/vps/vps_bootstrap.sh` | Shared startup script for Debian 13 — installs Docker (skipped if download.docker.com is unreachable, e.g., behind GFW), Tailscale, git, nodejs, python3-yaml, rsync; hardens SSH (port 9906, key-only); configures UFW (including tailscale0 interface), fail2ban, unattended-upgrades. Paste into provider's "Startup Script" / "User Data" field when creating an instance. |
 
 The Brewfile and PowerShell script are minimal, audited lists — not a full dump of every installed package. They contain only what's essential on any machine.
 

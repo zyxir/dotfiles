@@ -1,5 +1,5 @@
 #!/bin/bash
-# VPS Bootstrap -- shared setup script for Debian 12 (bookworm) instances.
+# VPS Bootstrap -- shared setup script for Debian 13 (trixie) instances.
 # Provisions a fresh VPS: Docker, SSH hardening, firewall, fail2ban,
 # unattended-upgrades.
 # Idempotent -- delete /etc/.vps-setup-done to force re-run.
@@ -7,7 +7,7 @@
 # Works on any provider (Aliyun, Vultr, Hetzner, etc.).
 # Usage -- provider startup script:
 #   Paste into the "Startup Script" / "User Data" field when creating
-#   a Debian 12 instance.
+#   a Debian 13 instance.
 #
 # Usage -- manual run (e.g., provider without startup-script support):
 #   ssh root@<ip> 'bash -s' < vps_bootstrap.sh
@@ -131,7 +131,8 @@ maxretry  = 5
 [sshd]
 enabled   = true
 port      = 9906
-logpath   = /var/log/auth.log
+backend   = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd
 F2BEOF
 
 systemctl restart fail2ban
