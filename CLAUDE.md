@@ -21,9 +21,10 @@ python3 install.py                 # normal run
 python3 install.py --debug         # verbose output
 python3 install.py --proxy <URL>   # use specific proxy for downloads
 python3 install.py --skip-sudo     # skip docker compose operations
+python3 install.py --dry           # show planned actions without modifying anything (alias: --dry-run)
 ```
 
-The script symlinks config files on all platforms. On Windows, symlinks require Developer Mode or Administrator privileges.
+The script symlinks config files on all platforms. On Windows, symlinks require Developer Mode or Administrator privileges; when symlinks cannot be created, files are copied instead.
 On macOS, the Rime task downloads schema files directly from GitHub (rime-ice, cangjie5, quick5) if missing — no external package manager needed.
 
 Proxy detection order: `--proxy` flag > `https_proxy`/`http_proxy` env vars > auto-probe `127.0.0.1:7897`. All network operations (font downloads, git clone, schema install, extension install) route through the configured proxy. The active proxy is displayed alongside environment and platform at startup.
@@ -80,7 +81,7 @@ The Brewfile and PowerShell script are minimal, audited lists — not a full dum
 
 ### Task internals
 
-`link()` delegates to `link_rec()` to create symlinks. Wrong-target destinations are removed before linking.
+`link()` delegates to `link_rec()` to create symlinks, falling back to copying when symlink creation raises `OSError` (e.g., no Developer Mode/admin on Windows). Wrong-target symlinks are unlinked; an existing regular file with identical content is left alone. Any other regular file at the destination is moved to a single per-user temp backup dir (`<tmp>/dotfiles-backup-<user>`) before replacement; leftovers from a prior run are cleared on first use, and the run ends with a warning pointing there. A per-user lock file in temp prevents concurrent runs.
 
 Fonts are installed by `AppTask` subclasses (`Fonts`) rather than symlinked. Only missing fonts are installed.
 

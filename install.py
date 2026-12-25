@@ -28,6 +28,27 @@ from typing import ClassVar
 
 logger = logging.getLogger(__name__)
 
+# Set by --dry-run: report planned actions without touching the filesystem
+# or network.
+_DRY_RUN = False
+_SYMLINKS_OK: bool | None = None
+
+
+def _symlinks_ok() -> bool:
+    """Return True if this process can create symlinks (probed once)."""
+    global _SYMLINKS_OK
+    if _SYMLINKS_OK is None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            dst = Path(td) / "dst"
+            src.write_text("")
+            try:
+                dst.symlink_to(src)
+                _SYMLINKS_OK = True
+            except OSError:
+                _SYMLINKS_OK = False
+    return _SYMLINKS_OK
+
 
 class _DebugTracker(logging.Handler):
     """Logging handler that records whether any debug message was emitted."""
@@ -73,29 +94,78 @@ def already_linked(src: Path, dst: Path) -> bool:
     return False
 
 
+class _Backup:
+    """Emergency backup area for files replaced during a run.
+
+    A single temporary directory holds backups from the current run;
+    anything left there by a previous run is cleared on first use.
+    """
+
+    def __init__(self) -> None:
+        self.dir = Path(tempfile.gettempdir()) / f"dotfiles-backup-{getpass.getuser()}"
+        self.paths: list[Path] = []
+
+    def backup(self, path: Path) -> None:
+        if not self.paths:
+            if self.dir.exists():
+                shutil.rmtree(self.dir)
+            self.dir.mkdir()
+        try:
+            rel = path.relative_to(Path.home())
+        except ValueError:
+            rel = Path("_abs") / path.relative_to(path.anchor)
+        dest = self.dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        logger.debug("backing up '%s' to '%s'", path, dest)
+        shutil.move(str(path), str(dest))
+        self.paths.append(path)
+
+
+_backup = _Backup()
+
+
 def link_rec(src: Path, dst: Path) -> bool:
-    """Symlink `dst` to `src` recursively without checking. Returns True if any symlink was created."""
+    """Symlink `dst` to `src` recursively, copying when symlinks are not permitted.
+
+    Existing regular files at `dst` are backed up before being replaced.
+    Returns True if any symlink or copy was created.
+    """
     if src.is_file():
         if already_linked(src, dst):
             logger.debug("skip existing '%s'", dst)
             return False
         elif dst.is_symlink() or dst.exists():
-            logger.debug("remove incorrect '%s'", dst)
-            dst.unlink()
+            if (
+                not dst.is_symlink()
+                and dst.is_file()
+                and dst.read_bytes() == src.read_bytes()
+            ):
+                logger.debug("skip identical copy '%s'", dst)
+                return False
+            if dst.is_symlink():
+                if _DRY_RUN:
+                    print_indented(f"would unlink '{dst}'", 2)
+                else:
+                    logger.debug("remove incorrect '%s'", dst)
+                    dst.unlink()
+            elif _DRY_RUN:
+                print_indented(f"would back up '{dst}'", 2)
+            else:
+                _backup.backup(dst)
+        if _DRY_RUN:
+            action = "symlink" if _symlinks_ok() else "copy"
+            print_indented(f"would {action} '{dst}'", 2)
+            return True
         logger.debug("creating symlink '%s'", dst)
         try:
             dst.symlink_to(src)
-        except OSError as e:
-            if getattr(e, "winerror", None) == 1314:
-                raise PermissionError(
-                    "Cannot create symlinks. Either:\n"
-                    "  • Enable Developer Mode: Settings → Privacy & Security → For Developers\n"
-                    "  • Or re-run this script as Administrator"
-                ) from e
-            raise
+        except OSError:
+            logger.debug("symlink failed for '%s', copying instead", dst)
+            shutil.copy2(src, dst)
         return True
     else:
-        dst.mkdir(exist_ok=True)
+        if not _DRY_RUN:
+            dst.mkdir(exist_ok=True)
         results = [link_rec(s, dst.joinpath(s.name)) for s in src.iterdir()]
         return any(results)
 
@@ -113,15 +183,17 @@ def cleanup_dead_symlinks(path: Path) -> None:
 def link(src: str | os.PathLike, dst: str | os.PathLike, mkdir: bool = False) -> bool:
     """Symlink `dst` to `src`. Returns True if any symlink was created.
 
-    On Windows, this requires Developer Mode or Administrator privileges.
+    On Windows, this requires Developer Mode or Administrator privileges to
+    create symlinks; otherwise files are copied instead.
     If `dst` is a directory, removes any dead symlinks after symlinking.
     """
     src_p, dst_p = pathify(src), pathify(dst)
     if not src_p.exists():
         raise FileNotFoundError(f"'{src_p}' does not exist")
-    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if not _DRY_RUN:
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
     created = link_rec(src_p, dst_p)
-    if src_p.is_dir():
+    if src_p.is_dir() and not _DRY_RUN:
         cleanup_dead_symlinks(dst_p)
     return created
 
@@ -275,6 +347,9 @@ def _install_schema_zip(
     if (rime_dir / sentinel).exists():
         return SKIPPED
 
+    if _DRY_RUN:
+        return f"would download {url}"
+
     with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
         tmp_path = Path(tmp.name)
 
@@ -404,11 +479,15 @@ def install_fonts_from_zip(
     Returns the list of filenames that were actually installed.
     """
     font_dir = _system_font_dir()
-    font_dir.mkdir(parents=True, exist_ok=True)
 
     if filenames is not None and all((font_dir / f).exists() for f in filenames):
         logger.debug("all fonts already installed, skipping download")
         return []
+
+    if _DRY_RUN:
+        return [f for f in (filenames or []) if not (font_dir / f).exists()]
+
+    font_dir.mkdir(parents=True, exist_ok=True)
 
     def _pwsh_download(src: str, dest: str) -> None:
         """Download *src* to *dest* via PowerShell's Invoke-WebRequest.
@@ -523,7 +602,8 @@ class Fonts(AppTask):
         )
         if not installed:
             return SKIPPED
-        return f"Installed {len(installed)} file(s): {', '.join(installed)}."
+        verb = "Would install" if _DRY_RUN else "Installed"
+        return f"{verb} {len(installed)} file(s): {', '.join(installed)}."
 
     def _source_han_sans(self) -> str | _Skipped | None:
         upstream = (
@@ -545,7 +625,8 @@ class Fonts(AppTask):
         )
         if not installed:
             return SKIPPED
-        return f"Installed {len(installed)} file(s): {', '.join(installed)}."
+        verb = "Would install" if _DRY_RUN else "Installed"
+        return f"{verb} {len(installed)} file(s): {', '.join(installed)}."
 
 
 class Vim(AppTask):
@@ -671,6 +752,9 @@ class VSCodium(AppTask):
         missing = [ext for ext in wanted if ext not in installed]
         if not missing:
             return SKIPPED
+        if _DRY_RUN:
+            print_indented(f"would install: {', '.join(missing)}", 2)
+            return None
         for ext in missing:
             logger.debug("installing extension %s", ext)
             subprocess.run(
@@ -699,6 +783,10 @@ class VSCodium(AppTask):
         to_disable = [ext for ext in _DISABLED_EXTENSIONS if ext in installed]
         if not to_disable:
             return SKIPPED
+        if _DRY_RUN:
+            for ext in to_disable:
+                print_indented(f"would disable '{ext}'", 2)
+            return None
         for ext in to_disable:
             logger.debug("disabling extension %s", ext)
             subprocess.run(
@@ -725,7 +813,8 @@ class PowerToys(AppTask):
     def _run(self) -> str | _Skipped | None:
         src_dir = pathify("./per_app/powertoys")
         dst_dir = pathify("~/AppData/Local/Microsoft/PowerToys")
-        dst_dir.mkdir(parents=True, exist_ok=True)
+        if not _DRY_RUN:
+            dst_dir.mkdir(parents=True, exist_ok=True)
 
         # Keyboard Manager: symlink (PowerToys doesn't rewrite this file)
         kb_src = src_dir / "Keyboard Manager" / "default.json"
@@ -750,6 +839,9 @@ class PowerToys(AppTask):
 
         merged = deep_merge(existing, ours)
 
+        if _DRY_RUN:
+            print_indented(f"would merge settings into '{settings_dst}'", 2)
+            return None
         settings_dst.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
         return None
 
@@ -1235,6 +1327,34 @@ def _supports_ansi() -> bool:
     )
 
 
+def _acquire_lock():
+    """Take a per-user exclusive lock for the duration of the run.
+
+    Returns the open lock file, which must stay open for the process
+    lifetime.  Exits if another install.py is already running.
+    """
+    lock_path = Path(tempfile.gettempdir()) / f"dotfiles-install-{getpass.getuser()}.lock"
+    lock = open(lock_path, "a+")
+    try:
+        if platform.system() == "Windows":
+            import msvcrt
+
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write("0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        sys.exit("Another install.py is already running.")
+    return lock
+
+
 def _environment() -> str:
     """Detect the environment based on OS."""
     system = platform.system()
@@ -1258,11 +1378,19 @@ if __name__ == "__main__":
         help="skip sudo operations (docker compose, etc.)",
         action="store_true",
     )
+    parser.add_argument(
+        "--dry",
+        "--dry-run",
+        dest="dry_run",
+        help="show what would change without modifying anything",
+        action="store_true",
+    )
     args = parser.parse_args()
     debug: bool = args.debug
+    _DRY_RUN = args.dry_run
 
     # On Windows, hand off to the PowerShell wrapper if we cannot create symlinks
-    if platform.system() == "Windows" and not _windows_symlink_capable():
+    if platform.system() == "Windows" and not _windows_symlink_capable() and not _DRY_RUN:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".ps1", delete=False) as f:
             f.write(_ELEVATE_PS1)
             ps1_path = f.name
@@ -1286,6 +1414,9 @@ if __name__ == "__main__":
         except OSError:
             pass
         sys.exit(0)
+
+    # Prevent concurrent runs; keep the lock open until the process exits.
+    _lock = _acquire_lock()
 
     # Detect and configure proxy for downloads
     proxy_url = _proxy_url(args.proxy)
@@ -1334,6 +1465,9 @@ if __name__ == "__main__":
         f"{C_INFO}▶{C_RESET} Environment: {C_INFO}{env}{C_RESET}  |  Platform: {C_INFO}{platform.system()}{C_RESET}  |  Proxy: {C_INFO}{proxy_display}{C_RESET}"
     )
     print()
+    if _DRY_RUN:
+        print(f"{C_WARN}Dry run — nothing will be modified.{C_RESET}")
+        print()
 
     tasks: list[Task] = []
     if platform.system() == "Darwin":
@@ -1376,7 +1510,7 @@ if __name__ == "__main__":
     for task in tasks:
         if isinstance(task, AppTask) and env in task.skip_envs:
             continue
-        if isinstance(task, HostTask) and not task.is_active:
+        if isinstance(task, HostTask) and (not task.is_active or _DRY_RUN):
             continue
         print_indented(f"{C_INFO}- {task.__doc__}...{C_RESET}", 0)
         try:
@@ -1401,3 +1535,12 @@ if __name__ == "__main__":
                 indent -= 2
         except Exception as e:  # noqa: BLE001 — top-level safety net
             print_indented(f"{C_FAIL}FAILED{C_RESET} {C_WARN}{e}{C_RESET}", 2)
+
+    if _backup.paths:
+        print()
+        print_indented(
+            f"{C_WARN}⚠ Backed up {len(_backup.paths)} replaced file(s) to {_backup.dir}{C_RESET}"
+        )
+        print_indented(
+            f"{C_WARN}  Copy anything you need — a later run will replace this backup.{C_RESET}"
+        )
