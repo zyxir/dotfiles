@@ -30,5 +30,8 @@
     "files.watcherExclude": {
         "**/.bloop/**": true,
         "**/.metals/**/*.{java,scala}": true
+    },
+    "workbench.editorAssociations": {
+        "*.md": "vscode.markdown.preview.editor"
     }
 }
